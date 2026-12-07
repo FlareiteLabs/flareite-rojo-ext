@@ -8,9 +8,12 @@
 //!   in the status bar and the view, and their errors are shown. Before the
 //!   first serve with a version of Rojo, it offers to install Rojo's Studio
 //!   plugin.
-//! - **Sourcemaps.** `rojo sourcemap --watch` keeps `sourcemap.json` up to
-//!   date for luau-lsp (the Luau extension). It's read for the Instances
-//!   view, and for explorer marks saying what each file becomes.
+//! - **Sourcemaps.** `rojo sourcemap --watch` keeps the main project's
+//!   `sourcemap.json` up to date for luau-lsp (the Luau extension), and
+//!   each other project's `sourcemap.<name>.json` beside its project file.
+//!   They're read for the Instances view (a row for each project when
+//!   there are several), and for explorer marks saying what each file
+//!   becomes.
 //! - **Commands.** Build (and open the place in Studio), upload (with an
 //!   Open Cloud API key kept in the system's credential store), syncback,
 //!   format, and new projects; installing Rojo with Rokit; Rokit's tools,
@@ -62,6 +65,8 @@ const PACKAGE_TYPES_WAIT_MS: u32 = 5_000;
 struct Config {
   project: String,
   sourcemap: bool,
+  /// Sourcemaps for the projects besides the main one too.
+  every_sourcemap: bool,
   include_non_scripts: bool,
   serve_port: i64,
   explorer_marks: bool,
@@ -81,6 +86,7 @@ impl Config {
         .trim_start_matches("./")
         .to_owned(),
       sourcemap: flag("sourcemap"),
+      every_sourcemap: flag("sourcemaps_for_every_project"),
       include_non_scripts: flag("sourcemap_include_non_scripts"),
       serve_port: match host::configuration("serve_port") {
         Some(ConfigValue::Integer(port)) => port,
@@ -112,11 +118,19 @@ struct Serve {
   last_error: Option<String>,
 }
 
-/// The `rojo sourcemap --watch` running, and what for.
+/// A `rojo sourcemap --watch` running, and what for.
 struct SourcemapRun {
   process: u64,
   folder: String,
   args: Vec<String>,
+}
+
+/// A project's sourcemap: where Rojo writes it, relative to the project's
+/// folder.
+#[derive(Debug, Clone, PartialEq)]
+struct Sourcemap {
+  project: Project,
+  output: String,
 }
 
 /// A program run once, and what to do when it ends.
@@ -225,16 +239,20 @@ enum Pending {
 
 #[derive(Default)]
 struct State {
-  /// The open folder, with `/`.
+  /// The open folder Rojo works in, with `/`: the main project's (a
+  /// workspace may have several folders), else the first.
   folder: Option<String>,
   trusted: bool,
+  /// Every open folder, with `/`, and whether it's trusted.
+  folders: Vec<(String, bool)>,
   projects: Vec<Project>,
-  watch: Option<u64>,
+  watches: Vec<u64>,
   /// What's being served, in the order it was started.
   serves: Vec<Serve>,
   /// The Studio plugin was offered, this session.
   plugin_offered: bool,
-  sourcemap: Option<SourcemapRun>,
+  /// The `rojo sourcemap --watch` running for each project.
+  sourcemaps: Vec<SourcemapRun>,
   /// Sourcemap failures are shown once, until it runs again.
   sourcemap_failure_shown: bool,
   tasks: HashMap<u64, Running>,
@@ -282,7 +300,25 @@ fn options(cwd: &str) -> ProcessOptions {
   }
 }
 
-/// The open folder, if it's trusted (asking the user to trust it if not).
+/// The open folder a project is in, if it's trusted (asking the user to
+/// trust it if not).
+fn project_folder(project: &Project) -> Result<String, String> {
+  let trusted = with_state(|state| {
+    state
+      .folders
+      .iter()
+      .any(|(folder, trusted)| *folder == project.folder && *trusted)
+  });
+  if trusted {
+    Ok(project.folder.clone())
+  } else {
+    workspace::request_trust();
+    Err("Rojo runs only in folders you trust.".into())
+  }
+}
+
+/// The open folder Rojo works in, if it's trusted (asking the user to trust
+/// it if not).
 fn trusted_folder() -> Result<String, String> {
   let folder = with_state(|state| state.folder.clone().map(|f| (f, state.trusted)));
   match folder {
@@ -324,29 +360,30 @@ fn not_installed(outcome: &Result<ProcessOutput, ProcessError>, lines: &[String]
 
 // --- Settings, the folder, and views ---------------------------------------
 
-/// Looks at the open folder again: its projects, the watch, the sourcemap,
-/// and what's shown.
+/// Looks at the open folders again: their projects, the watches, the
+/// sourcemap, and what's shown.
 fn refresh_folder() {
-  let folder = workspace::folder();
-  let path = folder.as_ref().map(|f| f.path.replace('\\', "/"));
+  let folders: Vec<(String, bool)> = workspace::folders()
+    .into_iter()
+    .map(|folder| (folder.path.replace('\\', "/"), folder.trusted))
+    .collect();
   let changed = with_state(|state| {
-    let changed = state.folder != path;
-    state.folder = path.clone();
-    state.trusted = folder.as_ref().is_some_and(|f| f.trusted);
+    let paths = |folders: &[(String, bool)]| -> Vec<String> {
+      folders.iter().map(|(path, _)| path.clone()).collect()
+    };
+    let changed = paths(&state.folders) != paths(&folders);
+    state.folders = folders.clone();
     changed
   });
   if changed {
-    if let Some(watch) = with_state(|state| state.watch.take()) {
+    for watch in with_state(|state| std::mem::take(&mut state.watches)) {
       workspace::unwatch(watch);
     }
     stop_all();
-    if let Some(path) = &path {
+    for (path, _) in &folders {
       match workspace::watch(path) {
-        Ok(watch) => with_state(|state| state.watch = Some(watch)),
-        Err(error) => log(
-          LogLevel::Warn,
-          &format!("couldn't watch the folder: {error:?}"),
-        ),
+        Ok(watch) => with_state(|state| state.watches.push(watch)),
+        Err(error) => log(LogLevel::Warn, &format!("couldn't watch {path}: {error:?}")),
       }
     }
   }
@@ -356,11 +393,35 @@ fn refresh_folder() {
 }
 
 fn refresh_projects() {
-  let folder = with_state(|state| state.folder.clone());
-  let projects = folder.as_deref().map(projects::find).unwrap_or_default();
+  let folders = with_state(|state| state.folders.clone());
+  let projects: Vec<Project> = folders
+    .iter()
+    .flat_map(|(folder, _)| projects::find(folder))
+    .collect();
   with_state(|state| state.projects = projects);
+  // Rojo works in the main project's folder (its sourcemap, tools), or the
+  // first.
+  let main = main_project().map(|project| project.folder);
+  with_state(|state| {
+    state.folder = main.or_else(|| state.folders.first().map(|(path, _)| path.clone()));
+    state.trusted = state
+      .folders
+      .iter()
+      .any(|(path, trusted)| Some(path) == state.folder.as_ref() && *trusted);
+  });
   show_projects();
   show_status();
+}
+
+/// A project's path as shown: relative to its folder, after the folder's
+/// name when several are open.
+fn shown_path(project: &Project, several: bool) -> String {
+  if several {
+    let name = project.folder.rsplit('/').next().unwrap_or(&project.folder);
+    format!("{name}/{}", project.relative)
+  } else {
+    project.relative.clone()
+  }
 }
 
 /// The project sourcemaps are made from and that's served by default: the
@@ -394,7 +455,13 @@ fn served() -> Vec<(String, Option<u16>)> {
 }
 
 fn show_projects() {
-  let (folder, projects) = with_state(|state| (state.folder.clone(), state.projects.clone()));
+  let (folder, projects, several) = with_state(|state| {
+    (
+      state.folder.clone(),
+      state.projects.clone(),
+      state.folders.len() > 1,
+    )
+  });
   let serving = served();
   let items: Vec<views::TreeItem> = projects
     .iter()
@@ -403,13 +470,14 @@ fn show_projects() {
         .iter()
         .find(|(path, _)| *path == project.path)
         .map(|(_, port)| *port);
+      let shown = shown_path(project, several);
       let description = match &served {
-        Some(Some(port)) => format!("{} · serving on {port}", project.relative),
-        Some(None) => format!("{} · starting", project.relative),
-        None => project.relative.clone(),
+        Some(Some(port)) => format!("{shown} · serving on {port}"),
+        Some(None) => format!("{shown} · starting"),
+        None => shown.clone(),
       };
       views::TreeItem {
-        id: project.relative.clone(),
+        id: project.path.clone(),
         parent: None,
         label: project.name.clone(),
         description: Some(description),
@@ -533,83 +601,160 @@ fn show_status() {
   let _ = workbench::set_status_item(STATUS, item.as_ref());
 }
 
-/// Reads `sourcemap.json` again, for the Instances view and the explorer.
+/// The sourcemaps that are kept (or, with the Sourcemap setting off, the
+/// main project's `sourcemap.json`, made otherwise), the main project's
+/// first.
+fn sourcemap_files(config: &Config) -> Vec<Sourcemap> {
+  let Some(main) = main_project() else {
+    return Vec::new();
+  };
+  let mut files = vec![Sourcemap {
+    output: sourcemap_output(&main, true),
+    project: main.clone(),
+  }];
+  if config.sourcemap && config.every_sourcemap {
+    let others = with_state(|state| state.projects.clone());
+    files.extend(
+      others
+        .into_iter()
+        .filter(|project| project.path != main.path)
+        .map(|project| Sourcemap {
+          output: sourcemap_output(&project, false),
+          project,
+        }),
+    );
+  }
+  files
+}
+
+/// Reads the sourcemaps again, for the Instances view and the explorer.
 fn show_instances() {
   let config = Config::read();
   let folder = with_state(|state| state.folder.clone());
-  let root = folder.as_deref().and_then(|folder| {
-    let text = flareite_extension_api::files::read_file(&join(folder, "sourcemap.json")).ok()?;
-    match sourcemap::parse(&text) {
-      Ok(root) => Some(root),
-      Err(error) => {
-        // Rojo may be writing it; the next change reads it again.
-        log(LogLevel::Debug, &error);
-        None
+  let several = with_state(|state| state.folders.len() > 1);
+  let read: Vec<(Sourcemap, sourcemap::Node)> = sourcemap_files(&config)
+    .into_iter()
+    .filter_map(|file| {
+      let text =
+        flareite_extension_api::files::read_file(&join(&file.project.folder, &file.output)).ok()?;
+      match sourcemap::parse(&text, &file.output) {
+        Ok(root) => Some((file, root)),
+        Err(error) => {
+          // Rojo may be writing it; the next change reads it again.
+          log(LogLevel::Debug, &error);
+          None
+        }
+      }
+    })
+    .collect();
+  if read.is_empty() {
+    let _ = views::set_items(INSTANCES_VIEW, &[]);
+    let _ = explorer::set_file_marks(&[]);
+    let text = if folder.is_none() {
+      "Open a folder with a Rojo project to see its instances."
+    } else if !config.sourcemap {
+      "Turn on the Sourcemap setting to see the project's instances here."
+    } else {
+      "The project's instances show here once Rojo has made sourcemap.json."
+    };
+    let buttons = if folder.is_some() && config.sourcemap {
+      vec![WelcomeButton {
+        label: "Regenerate Sourcemap".into(),
+        command: "flareite.rojo.regenerateSourcemap".into(),
+        argument: None,
+      }]
+    } else {
+      Vec::new()
+    };
+    let _ = views::set_welcome(
+      INSTANCES_VIEW,
+      Some(&Welcome {
+        text: text.into(),
+        buttons,
+      }),
+    );
+    return;
+  }
+  let (items, truncated) = match read.as_slice() {
+    [(file, root)] => sourcemap::items(root, &file.project.folder),
+    several_maps => {
+      let details: Vec<String> = several_maps
+        .iter()
+        .map(|(file, _)| shown_path(&file.project, several))
+        .collect();
+      let mapped: Vec<sourcemap::Mapped> = several_maps
+        .iter()
+        .zip(&details)
+        .map(|((file, root), detail)| sourcemap::Mapped {
+          root,
+          folder: &file.project.folder,
+          name: &file.project.name,
+          detail,
+          path: &file.project.path,
+        })
+        .collect();
+      sourcemap::items_of_projects(&mapped)
+    }
+  };
+  let _ = views::set_items(INSTANCES_VIEW, &items);
+  let _ = views::set_welcome(INSTANCES_VIEW, None);
+  if truncated {
+    log(
+      LogLevel::Info,
+      &format!(
+        "the Instances view shows the first {} instances",
+        sourcemap::MAX_ITEMS
+      ),
+    );
+  }
+  // What each file becomes: the main project's says first, as a file of
+  // several projects (shared code) becomes something in each.
+  let mut marks: Vec<FileMark> = Vec::new();
+  if config.explorer_marks {
+    for (file, root) in &read {
+      for mark in sourcemap::marks(root, &file.project.folder) {
+        if !marks.iter().any(|known| known.path == mark.path) {
+          marks.push(mark);
+        }
       }
     }
-  });
-  match (&root, &folder) {
-    (Some(root), Some(folder)) => {
-      let (items, truncated) = sourcemap::items(root, folder);
-      let _ = views::set_items(INSTANCES_VIEW, &items);
-      let _ = views::set_welcome(INSTANCES_VIEW, None);
-      if truncated {
-        log(
-          LogLevel::Info,
-          &format!(
-            "the Instances view shows the first {} instances",
-            sourcemap::MAX_ITEMS
-          ),
-        );
-      }
-      let marks: Vec<FileMark> = if config.explorer_marks {
-        sourcemap::marks(root, folder)
-      } else {
-        Vec::new()
-      };
-      if let Err(error) = explorer::set_file_marks(&marks) {
-        log(LogLevel::Warn, &format!("couldn't mark files: {error:?}"));
-      }
-    }
-    _ => {
-      let _ = views::set_items(INSTANCES_VIEW, &[]);
-      let _ = explorer::set_file_marks(&[]);
-      let text = if folder.is_none() {
-        "Open a folder with a Rojo project to see its instances."
-      } else if !config.sourcemap {
-        "Turn on the Sourcemap setting to see the project's instances here."
-      } else {
-        "The project's instances show here once Rojo has made sourcemap.json."
-      };
-      let buttons = if folder.is_some() && config.sourcemap {
-        vec![WelcomeButton {
-          label: "Regenerate Sourcemap".into(),
-          command: "flareite.rojo.regenerateSourcemap".into(),
-          argument: None,
-        }]
-      } else {
-        Vec::new()
-      };
-      let _ = views::set_welcome(
-        INSTANCES_VIEW,
-        Some(&Welcome {
-          text: text.into(),
-          buttons,
-        }),
-      );
-    }
+  }
+  if let Err(error) = explorer::set_file_marks(&marks) {
+    log(LogLevel::Warn, &format!("couldn't mark files: {error:?}"));
   }
 }
 
 // --- Sourcemaps ------------------------------------------------------------
 
-fn sourcemap_args(project: &Project, config: &Config) -> Vec<String> {
+/// Where a project's sourcemap goes, relative to its folder: the main
+/// project's is `sourcemap.json`, which luau-lsp reads; another's is
+/// `sourcemap.<name>.json` beside its project file, as
+/// `sourcemap.lobby.json` for `lobby.project.json`.
+fn sourcemap_output(project: &Project, main: bool) -> String {
+  if main {
+    return "sourcemap.json".into();
+  }
+  let (directory, file) = match project.relative.rsplit_once('/') {
+    Some((directory, file)) => (Some(directory), file),
+    None => (None, project.relative.as_str()),
+  };
+  let name = format!(
+    "sourcemap.{}.json",
+    file.strip_suffix(".project.json").unwrap_or(file)
+  );
+  match directory {
+    Some(directory) => format!("{directory}/{name}"),
+    None => name,
+  }
+}
+
+fn sourcemap_args(project: &Project, output: &str, config: &Config) -> Vec<String> {
   let mut args: Vec<String> = [
     "sourcemap",
     &project.relative,
     "--watch",
     "--output",
-    "sourcemap.json",
+    output,
     "--color",
     "never",
   ]
@@ -621,52 +766,81 @@ fn sourcemap_args(project: &Project, config: &Config) -> Vec<String> {
   args
 }
 
-/// Starts, stops, or restarts `rojo sourcemap --watch` as the settings and
-/// the folder call for; `again` restarts it even if it's running as asked.
+/// Starts, stops, or restarts the `rojo sourcemap --watch` of each project
+/// as the settings and the folders call for: the main project's, and with
+/// Sourcemaps for Every Project, the others' in trusted folders. `again`
+/// restarts them even if they're running as asked.
 fn configure_sourcemap(again: bool) {
   let config = Config::read();
-  let (folder, trusted) = with_state(|state| (state.folder.clone(), state.trusted));
-  let wanted = match (folder, main_project()) {
-    (Some(folder), Some(project)) if config.sourcemap && trusted => {
-      Some((folder, sourcemap_args(&project, &config)))
-    }
-    _ => None,
-  };
-  let running = with_state(|state| {
-    let same = match (&state.sourcemap, &wanted) {
-      (Some(run), Some((folder, args))) => &run.folder == folder && &run.args == args,
-      _ => false,
-    };
-    if same && !again {
-      return true;
-    }
-    if let Some(run) = state.sourcemap.take() {
-      // Its end is no longer the running one's, and says nothing.
-      processes::kill(run.process);
-    }
-    false
+  let trusted_folders: Vec<String> = with_state(|state| {
+    state
+      .folders
+      .iter()
+      .filter(|(_, trusted)| *trusted)
+      .map(|(folder, _)| folder.clone())
+      .collect()
   });
-  let Some((folder, args)) = wanted.filter(|_| !running) else {
-    return;
+  let wanted: Vec<(String, Vec<String>)> = if config.sourcemap {
+    sourcemap_files(&config)
+      .into_iter()
+      .filter(|file| trusted_folders.contains(&file.project.folder))
+      .map(|file| {
+        let args = sourcemap_args(&file.project, &file.output, &config);
+        (file.project.folder, args)
+      })
+      .collect()
+  } else {
+    Vec::new()
   };
-  match spawn("rojo", &args, &folder) {
-    Ok(process) => {
-      log(
-        LogLevel::Info,
-        &format!("making sourcemaps: rojo {}", args.join(" ")),
-      );
-      with_state(|state| {
-        state.sourcemap = Some(SourcemapRun {
-          process,
-          folder,
-          args,
-        });
-      });
+  let to_start: Vec<(String, Vec<String>)> = with_state(|state| {
+    let mut kept = Vec::new();
+    for run in state.sourcemaps.drain(..) {
+      let still = wanted
+        .iter()
+        .any(|(folder, args)| *folder == run.folder && *args == run.args);
+      if still && !again {
+        kept.push(run);
+      } else {
+        // Its end is no longer a running one's, and says nothing.
+        processes::kill(run.process);
+      }
     }
-    Err(error) => sourcemap_failed(
-      &describe("Rojo", &error),
-      matches!(error, ProcessError::NotFound(_)),
-    ),
+    state.sourcemaps = kept;
+    wanted
+      .iter()
+      .filter(|(folder, args)| {
+        !state
+          .sourcemaps
+          .iter()
+          .any(|run| run.folder == *folder && run.args == *args)
+      })
+      .cloned()
+      .collect()
+  });
+  for (folder, args) in to_start {
+    match spawn("rojo", &args, &folder) {
+      Ok(process) => {
+        log(
+          LogLevel::Info,
+          &format!("making sourcemaps: rojo {}", args.join(" ")),
+        );
+        with_state(|state| {
+          state.sourcemaps.push(SourcemapRun {
+            process,
+            folder,
+            args,
+          });
+        });
+      }
+      Err(error) => {
+        sourcemap_failed(
+          &describe("Rojo", &error),
+          matches!(error, ProcessError::NotFound(_)),
+        );
+        // The others would fail the same way.
+        break;
+      }
+    }
   }
 }
 
@@ -765,7 +939,7 @@ fn serve(project: Project) -> Result<(), String> {
 /// extension's other serves don't have. `tries` counts ports that were in
 /// use.
 fn start_serve(project: Project, from: u16, tries: u16) -> Result<(), String> {
-  let folder = trusted_folder()?;
+  let folder = project_folder(&project)?;
   let wanted = wanted_port(&project);
   let taken: Vec<u16> = with_state(|state| state.serves.iter().map(|serve| serve.port).collect());
   let port = free_port(from, &taken).ok_or("No port is free to serve on.")?;
@@ -1028,11 +1202,7 @@ fn output(lines: ProcessLines) {
   let whose = with_state(|state| {
     if state.serves.iter().any(|serve| serve.process == process) {
       Whose::Serve
-    } else if state
-      .sourcemap
-      .as_ref()
-      .is_some_and(|run| run.process == process)
-    {
+    } else if state.sourcemaps.iter().any(|run| run.process == process) {
       Whose::Sourcemap
     } else if let Some(running) = state.tasks.get(&process) {
       Whose::Task(running.task.program())
@@ -1206,14 +1376,14 @@ fn finished(finished: FinishedProcess) {
     return;
   }
   let sourcemap = with_state(|state| {
-    let current = state
-      .sourcemap
-      .as_ref()
-      .is_some_and(|run| run.process == process);
-    if current {
-      state.sourcemap = None;
+    let index = state
+      .sourcemaps
+      .iter()
+      .position(|run| run.process == process);
+    if let Some(index) = index {
+      state.sourcemaps.remove(index);
     }
-    current
+    index.is_some()
   });
   if sourcemap {
     match &outcome {
@@ -1235,9 +1405,14 @@ fn finished(finished: FinishedProcess) {
   task_finished(running, &outcome);
 }
 
-/// Starts a program for a task.
+/// Starts a program for a task, in the folder Rojo works in.
 fn run_task(task: Task, args: Vec<String>) -> Result<(), String> {
-  let folder = trusted_folder()?;
+  run_task_in(task, args, &trusted_folder()?)
+}
+
+/// Starts a program for a task in `folder`, an open folder that's trusted.
+fn run_task_in(task: Task, args: Vec<String>, folder: &str) -> Result<(), String> {
+  let folder = folder.to_owned();
   let program = task.program();
   match spawn(program, &args, &folder) {
     Ok(process) => {
@@ -1535,7 +1710,8 @@ fn answered(answer: PromptAnswer) -> Result<(), String> {
     }
     Pending::SyncbackConfirm { project, input } => {
       if button == Some(0) {
-        run_task(
+        let folder = project_folder(&project)?;
+        run_task_in(
           Task::Syncback,
           args(&[
             "syncback",
@@ -1546,6 +1722,7 @@ fn answered(answer: PromptAnswer) -> Result<(), String> {
             "--color",
             "never",
           ]),
+          &folder,
         )?;
       }
     }
@@ -1761,9 +1938,10 @@ fn act(action: Action, project: Project) -> Result<(), String> {
       );
       Ok(())
     }
-    Action::Format => run_task(
+    Action::Format => run_task_in(
       Task::Format,
       args(&["fmt-project", &project.relative, "--color", "never"]),
+      &project_folder(&project)?,
     ),
   }
 }
@@ -1777,14 +1955,14 @@ fn build_to(project: Project, output: String, open: bool) -> Result<(), String> 
   if open && !extension.starts_with("rbxl") {
     return Err("Roblox Studio opens places: build to a .rbxl or .rbxlx file.".into());
   }
-  let folder = trusted_folder()?;
+  let folder = project_folder(&project)?;
   set_project_value(&project, "build", &output);
   let absolute = if output.starts_with('/') || output.contains(':') {
     output.clone()
   } else {
     join(&folder, &output)
   };
-  run_task(
+  run_task_in(
     Task::Build {
       output: absolute,
       open,
@@ -1797,11 +1975,13 @@ fn build_to(project: Project, output: String, open: bool) -> Result<(), String> 
       "--color",
       "never",
     ]),
+    &folder,
   )
 }
 
 fn upload(project: &Project, universe: &str, place: &str, key: &str) -> Result<(), String> {
-  run_task(
+  let folder = project_folder(project)?;
+  run_task_in(
     Task::Upload,
     args(&[
       "upload",
@@ -1815,6 +1995,7 @@ fn upload(project: &Project, universe: &str, place: &str, key: &str) -> Result<(
       "--color",
       "never",
     ]),
+    &folder,
   )
 }
 
@@ -1978,9 +2159,27 @@ fn files_changed(changes: FileChanges) {
     .iter()
     .filter_map(|path| relative_to(&folder, path))
     .collect();
-  if relative.iter().any(|path| projects::is_project_file(path)) {
+  // Project files of every open folder; the rest is the main folder's.
+  let folders = with_state(|state| state.folders.clone());
+  let projects_changed = changes.paths.iter().any(|path| {
+    folders.iter().any(|(open, _)| {
+      relative_to(open, path).is_some_and(|relative| projects::is_project_file(&relative))
+    })
+  });
+  if projects_changed {
     refresh_projects();
     configure_sourcemap(false);
+  }
+  // Any project's sourcemap; the main one's is what Wally's packages are
+  // typed from.
+  let maps = sourcemap_files(&Config::read());
+  let map_changed = changes.paths.iter().any(|path| {
+    maps.iter().any(|map| {
+      relative_to(&map.project.folder, path).is_some_and(|relative| relative == map.output)
+    })
+  });
+  if map_changed && !relative.iter().any(|path| path == "sourcemap.json") {
+    show_instances();
   }
   if relative.iter().any(|path| path == "sourcemap.json") {
     with_state(|state| state.sourcemap_failure_shown = false);
@@ -2130,7 +2329,7 @@ impl Extension for Rojo {
       for serve in state.serves.drain(..) {
         processes::kill(serve.process);
       }
-      if let Some(run) = state.sourcemap.take() {
+      for run in state.sourcemaps.drain(..) {
         processes::kill(run.process);
       }
     });
@@ -2346,10 +2545,25 @@ mod tests {
   }
 
   #[test]
+  fn projects_of_other_folders_show_after_the_folders_name() {
+    let project = Project {
+      path: "C:/work/game/default.project.json".into(),
+      relative: "default.project.json".into(),
+      folder: "C:/work/game".into(),
+      name: "game".into(),
+      place: true,
+      serve_port: None,
+    };
+    assert_eq!(shown_path(&project, false), "default.project.json");
+    assert_eq!(shown_path(&project, true), "game/default.project.json");
+  }
+
+  #[test]
   fn sourcemaps_watch_the_project() {
     let project = Project {
       path: "/g/default.project.json".into(),
       relative: "default.project.json".into(),
+      folder: "/g".into(),
       name: "g".into(),
       place: true,
       serve_port: None,
@@ -2357,13 +2571,14 @@ mod tests {
     let config = Config {
       project: "default.project.json".into(),
       sourcemap: true,
+      every_sourcemap: true,
       include_non_scripts: true,
       serve_port: 0,
       explorer_marks: true,
       wally_prompt: true,
     };
     assert_eq!(
-      sourcemap_args(&project, &config),
+      sourcemap_args(&project, &sourcemap_output(&project, true), &config),
       [
         "sourcemap",
         "default.project.json",
@@ -2374,6 +2589,31 @@ mod tests {
         "never",
         "--include-non-scripts"
       ]
+    );
+  }
+
+  #[test]
+  fn other_projects_sourcemaps_go_beside_their_project_files() {
+    let project = |relative: &str| Project {
+      path: format!("/g/{relative}"),
+      relative: relative.into(),
+      folder: "/g".into(),
+      name: "g".into(),
+      place: true,
+      serve_port: None,
+    };
+    assert_eq!(
+      sourcemap_output(&project("lobby.project.json"), false),
+      "sourcemap.lobby.json"
+    );
+    assert_eq!(
+      sourcemap_output(&project("games/arena/default.project.json"), false),
+      "games/arena/sourcemap.default.json"
+    );
+    // The main project's is what luau-lsp reads.
+    assert_eq!(
+      sourcemap_output(&project("lobby.project.json"), true),
+      "sourcemap.json"
     );
   }
 }

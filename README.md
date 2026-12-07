@@ -55,11 +55,20 @@ The **Rojo** entry in the activity bar has two sections:
   the Studio plugin, Rokit's tools, and Wally's packages.
 - **Instances**: the instances the project makes, from the sourcemap. Click one to open its file.
 
+In a workspace of several folders (extension API 2.6), **Projects** lists the project files of
+every folder you trust, after their folder's name, and each project serves and builds in its own
+folder. The sourcemap, Rokit, and Wally are the main project's folder's (the Project setting's,
+or the first project's).
+
 ## Sourcemaps
 
 luau-lsp resolves `require(script.Parent.Module)` and instance paths with a `sourcemap.json`.
 The extension keeps it up to date with `rojo sourcemap --watch` from the Project setting's
-project (or the first one). Turn off **Sourcemap** to make it yourself, and **Sourcemap Include
+project (or the first one). With several projects, it keeps each other project's sourcemap too,
+beside its project file: `sourcemap.lobby.json` for `lobby.project.json` (add them to your
+`.gitignore` with `sourcemap.json`). **Instances** then shows a row for each project with its
+instances, and the explorer marks say what each file becomes (the main project's first). luau-lsp
+reads only `sourcemap.json`. Turn off **Sourcemaps for Every Project** to keep only the main one. Turn off **Sourcemap** to make it yourself, and **Sourcemap Include
 Non Scripts** to list only scripts. **Rojo: Regenerate Sourcemap** starts Rojo again.
 
 ## The explorer

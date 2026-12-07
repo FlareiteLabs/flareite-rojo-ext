@@ -1,6 +1,7 @@
-//! `sourcemap.json`, which `rojo sourcemap` writes: the instances a project
-//! makes, and the files each is made from. luau-lsp reads it to resolve
-//! requires; here it's the Instances view, and the explorer's marks.
+//! Sourcemaps, which `rojo sourcemap` writes: the instances a project
+//! makes, and the files each is made from. luau-lsp reads `sourcemap.json`
+//! (the main project's) to resolve requires; here each project's is the
+//! Instances view, and the explorer's marks.
 
 use flareite_extension_api::explorer::FileMark;
 use flareite_extension_api::views::{Expansion, ItemIcon, TreeItem};
@@ -24,8 +25,9 @@ pub struct Node {
   pub children: Vec<Node>,
 }
 
-pub fn parse(text: &str) -> Result<Node, String> {
-  serde_json::from_str(text).map_err(|error| format!("sourcemap.json isn't readable: {error}"))
+/// Reads a sourcemap; `name` (its file's) says which in an error.
+pub fn parse(text: &str, name: &str) -> Result<Node, String> {
+  serde_json::from_str(text).map_err(|error| format!("{name} isn't readable: {error}"))
 }
 
 /// Whether a name can follow a `.` in Luau.
@@ -78,33 +80,95 @@ pub fn badge(class: &str, file: &str) -> Option<&'static str> {
 pub fn items(root: &Node, folder: &str) -> (Vec<TreeItem>, bool) {
   let mut items = Vec::new();
   let mut truncated = false;
+  add_root(root, folder, "", None, &mut items, &mut truncated);
+  (items, truncated)
+}
+
+/// A project of several with sourcemaps, and its sourcemap.
+pub struct Mapped<'a> {
+  pub root: &'a Node,
+  /// The folder Rojo ran in for it.
+  pub folder: &'a str,
+  /// Its row: the project's name, and where its file is.
+  pub name: &'a str,
+  pub detail: &'a str,
+  /// Its project file, opened from its row.
+  pub path: &'a str,
+}
+
+/// The view's items for several projects: a row for each, open, with its
+/// instances under it; and whether some were left out.
+pub fn items_of_projects(projects: &[Mapped]) -> (Vec<TreeItem>, bool) {
+  let mut items = Vec::new();
+  let mut truncated = false;
+  for (index, project) in projects.iter().enumerate() {
+    if items.len() >= MAX_ITEMS {
+      truncated = true;
+      break;
+    }
+    let id = format!("p{index}");
+    items.push(TreeItem {
+      id: id.clone(),
+      parent: None,
+      label: project.name.to_owned(),
+      description: Some(project.detail.to_owned()),
+      tooltip: Some(project.detail.to_owned()),
+      icon: ItemIcon::File(file_name(project.path).to_owned()),
+      mark: None,
+      context: Some("file".into()),
+      expansion: Expansion::Expanded,
+      command: Some("flareite.rojo.openInstance".into()),
+      argument: Some(project.path.to_owned()),
+    });
+    add_root(
+      project.root,
+      project.folder,
+      &format!("{id}/"),
+      Some(id),
+      &mut items,
+      &mut truncated,
+    );
+  }
+  (items, truncated)
+}
+
+/// Adds a sourcemap's items under `parent` (none: at the top), their ids
+/// after `prefix`.
+fn add_root(
+  root: &Node,
+  folder: &str,
+  prefix: &str,
+  parent: Option<String>,
+  items: &mut Vec<TreeItem>,
+  truncated: &mut bool,
+) {
   if root.class_name == "DataModel" {
     for (index, child) in root.children.iter().enumerate() {
       add_items(
         child,
-        index.to_string(),
-        None,
+        format!("{prefix}{index}"),
+        parent.clone(),
         &child_path("game", &child.name),
         folder,
-        &mut items,
-        &mut truncated,
+        items,
+        truncated,
       );
     }
   } else {
+    let first = items.len();
     add_items(
       root,
-      "0".into(),
-      None,
+      format!("{prefix}0"),
+      parent,
       &root.name,
       folder,
-      &mut items,
-      &mut truncated,
+      items,
+      truncated,
     );
-    if let Some(item) = items.first_mut() {
+    if let Some(item) = items.get_mut(first) {
       item.expansion = Expansion::Expanded;
     }
   }
-  (items, truncated)
 }
 
 fn add_items(
@@ -220,8 +284,58 @@ mod tests {
   const PLACE: &str = r#"{"name":"rojo-place","className":"DataModel","filePaths":["default.project.json"],"children":[{"name":"Lighting","className":"Lighting"},{"name":"ReplicatedStorage","className":"ReplicatedStorage","children":[{"name":"Shared","className":"Folder","children":[{"name":"Hello","className":"ModuleScript","filePaths":["src/shared/Hello.luau"]}]}]},{"name":"ServerScriptService","className":"ServerScriptService","children":[{"name":"Server","className":"Script","filePaths":["src/server/init.server.luau"]}]},{"name":"StarterPlayer","className":"StarterPlayer","children":[{"name":"StarterPlayerScripts","className":"StarterPlayerScripts","children":[{"name":"Client","className":"LocalScript","filePaths":["src/client/init.client.luau"]}]}]},{"name":"Workspace","className":"Workspace","children":[{"name":"Baseplate","className":"Part"},{"name":"My Part","className":"Part","filePaths":["src/My Part.model.json"]}]}]}"#;
 
   #[test]
+  fn several_projects_each_have_a_row_with_their_instances() {
+    let place = parse(PLACE, "sourcemap.json").expect("parses");
+    let lobby = parse(
+      r#"{"name":"Lobby","className":"DataModel","children":[{"name":"Workspace","className":"Workspace"}]}"#,
+      "sourcemap.lobby.json",
+    )
+    .expect("parses");
+    let (items, truncated) = items_of_projects(&[
+      Mapped {
+        root: &place,
+        folder: "C:/game",
+        name: "rojo-place",
+        detail: "default.project.json",
+        path: "C:/game/default.project.json",
+      },
+      Mapped {
+        root: &lobby,
+        folder: "C:/game",
+        name: "Lobby",
+        detail: "lobby.project.json",
+        path: "C:/game/lobby.project.json",
+      },
+    ]);
+    assert!(!truncated);
+    let top: Vec<&str> = items
+      .iter()
+      .filter(|item| item.parent.is_none())
+      .map(|item| item.label.as_str())
+      .collect();
+    assert_eq!(top, ["rojo-place", "Lobby"]);
+    let under_lobby: Vec<&str> = items
+      .iter()
+      .filter(|item| item.parent.as_deref() == Some("p1"))
+      .map(|item| item.label.as_str())
+      .collect();
+    assert_eq!(under_lobby, ["Workspace"]);
+    // Ids stay unique across the projects.
+    let mut ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count);
+    assert!(
+      parse("{", "sourcemap.lobby.json")
+        .unwrap_err()
+        .contains("sourcemap.lobby.json")
+    );
+  }
+
+  #[test]
   fn lists_a_places_services_and_their_instances() {
-    let root = parse(PLACE).expect("parses");
+    let root = parse(PLACE, "sourcemap.json").expect("parses");
     let (items, truncated) = items(&root, "C:/game");
     assert!(!truncated);
     let labels: Vec<&str> = items
@@ -277,7 +391,7 @@ mod tests {
 
   #[test]
   fn marks_scripts_and_init_folders() {
-    let root = parse(PLACE).expect("parses");
+    let root = parse(PLACE, "sourcemap.json").expect("parses");
     let marks = marks(&root, "C:/game");
     let found: Vec<(&str, Option<&str>)> = marks
       .iter()
@@ -309,7 +423,7 @@ mod tests {
 
   #[test]
   fn models_list_their_root() {
-    let root = parse(r#"{"name":"Lib","className":"ModuleScript","filePaths":["src/init.luau"],"children":[{"name":"Util","className":"ModuleScript","filePaths":["src/Util.luau"]}]}"#).expect("parses");
+    let root = parse(r#"{"name":"Lib","className":"ModuleScript","filePaths":["src/init.luau"],"children":[{"name":"Util","className":"ModuleScript","filePaths":["src/Util.luau"]}]}"#, "sourcemap.json").expect("parses");
     let (items, _) = items(&root, "/lib");
     assert_eq!(items[0].label, "Lib");
     assert_eq!(items[0].expansion, Expansion::Expanded);

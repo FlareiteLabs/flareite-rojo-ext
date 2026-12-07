@@ -4,7 +4,7 @@
 # API; and Rokit and Wally. See Flareite's docs/extensions.md.
 id = "flareite.rojo"
 name = "Rojo"
-version = "1.1.0"
+version = "1.2.0"
 description = "Roblox projects with Rojo: serve to Studio, build, sourcemaps, the instance tree, checked project files, and Rokit and Wally."
 author = "Flareite"
 icon = "icon.svg"
@@ -287,6 +287,11 @@ description = "The project file, in the open folder, that sourcemaps are made fr
 type = "boolean"
 default = true
 description = "Keep sourcemap.json up to date with `rojo sourcemap --watch`, for luau-lsp (the Luau extension) to resolve requires and instances, and for the Instances view and explorer marks."
+
+[configuration.sourcemaps_for_every_project]
+type = "boolean"
+default = true
+description = "Keep a sourcemap for every project in the folder too, not only the main one (the Project setting's): `sourcemap.<name>.json` beside each project file, as `sourcemap.lobby.json` for `lobby.project.json`. The Instances view shows each project's instances. luau-lsp reads only the main project's sourcemap.json."
 
 [configuration.sourcemap_include_non_scripts]
 type = "boolean"

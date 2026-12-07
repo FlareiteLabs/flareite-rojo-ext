@@ -1,5 +1,5 @@
-//! The Rojo projects in the open folder: its `*.project.json` files, except
-//! those of installed packages.
+//! The Rojo projects in the open folders: their `*.project.json` files,
+//! except those of installed packages.
 
 use flareite_extension_api::files;
 use serde::Deserialize;
@@ -9,8 +9,11 @@ use serde::Deserialize;
 pub struct Project {
   /// Absolute, with `/` between names.
   pub path: String,
-  /// Relative to the open folder, with `/`.
+  /// Relative to its open folder, with `/`.
   pub relative: String,
+  /// The open folder it's in (a workspace may have several), with `/`:
+  /// Rojo runs there for it.
+  pub folder: String,
   /// Its `name`, or the file's name without `.project.json`.
   pub name: String,
   /// Its tree is a DataModel: it builds a place, not a model.
@@ -123,6 +126,7 @@ pub fn read(folder: &str, relative: &str) -> Option<Project> {
       .and_then(|tree| tree.class_name)
       .is_some_and(|class| class == "DataModel"),
     relative: relative.to_owned(),
+    folder: folder.to_owned(),
     path,
   })
 }
@@ -233,6 +237,7 @@ mod tests {
     let project = Project {
       path: "/g/default.project.json".into(),
       relative: "default.project.json".into(),
+      folder: String::new(),
       name: "My Game: Two".into(),
       place: true,
       serve_port: None,
